@@ -1,0 +1,136 @@
+# Builds Gaps (private repo Dreajar/gaps, an Expo app) on a GitHub Mac, signs it and uploads it to TestFlight.
+# This repo is public only so GitHub Actions minutes are free; it holds no app code.
+# All keys are encrypted repository secrets: they are never shown in logs and are not available to forks.
+# Secrets: ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_P8, APPLE_TEAM_ID, DIST_P12, DIST_P12_PASSWORD, GAPS_DEPLOY_KEY,
+# GAPS_GEMINI_KEY, PROFILE_GAPS, PROFILE_GAPS_WIDGET, PROFILE_GAPS_SHARE.
+name: Gaps iOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch or commit of Dreajar/gaps to build"
+        default: main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      DIST_P12: ${{ secrets.DIST_P12 }}
+      DIST_P12_PASSWORD: ${{ secrets.DIST_P12_PASSWORD }}
+      PROFILE_GAPS: ${{ secrets.PROFILE_GAPS }}
+      PROFILE_GAPS_WIDGET: ${{ secrets.PROFILE_GAPS_WIDGET }}
+      PROFILE_GAPS_SHARE: ${{ secrets.PROFILE_GAPS_SHARE }}
+      # Built into the JS bundle so the app needs no key screen. Only the founder installs this build.
+      EXPO_PUBLIC_GEMINI_KEY: ${{ secrets.GAPS_GEMINI_KEY }}
+    defaults:
+      run:
+        working-directory: gaps
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Dreajar/gaps
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.GAPS_DEPLOY_KEY }}
+          path: gaps
+
+      - name: Build number
+        working-directory: .
+        # Builds 1-16 came from the old workflow, so this repo continues from 17.
+        run: echo "BUILD=$((GITHUB_RUN_NUMBER + 16))" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Make the Xcode project
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_[0-9]*.app | grep -viE 'beta|rc' | sort -V | tail -1)"
+          xcodebuild -version
+          npm ci
+          node -e "const f='app.json',fs=require('fs'),a=JSON.parse(fs.readFileSync(f));a.expo.ios.buildNumber=process.env.BUILD;fs.writeFileSync(f,JSON.stringify(a,null,2))"
+          npx expo prebuild -p ios --clean
+          # Manual signing per target: Apple Distribution and each target's App Store profile.
+          ruby -e '
+            require "xcodeproj"
+            map = { "com.studioapps.gaps" => "Gaps AppStore", "com.studioapps.gaps.widget" => "GapsWidget AppStore", "com.studioapps.gaps.share" => "GapsShare AppStore" }
+            path = Dir["ios/*.xcodeproj"].first
+            p = Xcodeproj::Project.open(path)
+            p.targets.each do |t|
+              t.build_configurations.each do |c|
+                bid = c.build_settings["PRODUCT_BUNDLE_IDENTIFIER"]
+                puts "#{t.name} #{c.name} #{bid}"
+                next unless map[bid]
+                s = c.build_settings
+                s["CODE_SIGN_STYLE"] = "Manual"
+                s["DEVELOPMENT_TEAM"] = ENV["APPLE_TEAM_ID"]
+                s["CODE_SIGN_IDENTITY"] = "Apple Distribution"
+                s["CODE_SIGN_IDENTITY[sdk=iphoneos*]"] = "Apple Distribution"
+                s["PROVISIONING_PROFILE_SPECIFIER"] = map[bid]
+              end
+            end
+            p.save
+          '
+
+      - name: Sign and upload to TestFlight
+        run: |
+          KC="$RUNNER_TEMP/signing.keychain-db"; KCPW=$(uuidgen)
+          security create-keychain -p "$KCPW" "$KC"
+          security set-keychain-settings -lut 3600 "$KC"
+          security unlock-keychain -p "$KCPW" "$KC"
+          echo "$DIST_P12" | base64 --decode > "$RUNNER_TEMP/dist.p12"
+          security import "$RUNNER_TEMP/dist.p12" -k "$KC" -P "$DIST_P12_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KCPW" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/dist.p12"
+          for d in "$HOME/Library/MobileDevice/Provisioning Profiles" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"; do
+            mkdir -p "$d"
+            echo "$PROFILE_GAPS" | base64 --decode > "$d/Gaps.mobileprovision"
+            echo "$PROFILE_GAPS_WIDGET" | base64 --decode > "$d/GapsWidget.mobileprovision"
+            echo "$PROFILE_GAPS_SHARE" | base64 --decode > "$d/GapsShare.mobileprovision"
+          done
+
+          WS=$(ls -d ios/*.xcworkspace | head -1); SCHEME=$(basename "$WS" .xcworkspace)
+          xcodebuild archive \
+            -workspace "$WS" -scheme "$SCHEME" -configuration Release \
+            -destination "generic/platform=iOS" -archivePath "build/Gaps.xcarchive" \
+            CURRENT_PROJECT_VERSION=$BUILD \
+            OTHER_CODE_SIGN_FLAGS="--keychain $KC" \
+            > archive.log 2>&1 || { grep -E "error:|ARCHIVE FAILED" archive.log | head -60; tail -40 archive.log; exit 1; }
+
+          KEY="$RUNNER_TEMP/AuthKey_$ASC_KEY_ID.p8"
+          printf '%s\n' "$ASC_KEY_P8" > "$KEY"
+          printf '%s\n' \
+            '<?xml version="1.0" encoding="UTF-8"?>' \
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+            '<plist version="1.0"><dict>' \
+            '<key>method</key><string>app-store-connect</string>' \
+            '<key>destination</key><string>upload</string>' \
+            '<key>signingStyle</key><string>manual</string>' \
+            '<key>signingCertificate</key><string>Apple Distribution</string>' \
+            "<key>teamID</key><string>$APPLE_TEAM_ID</string>" \
+            '<key>provisioningProfiles</key><dict>' \
+            '<key>com.studioapps.gaps</key><string>Gaps AppStore</string>' \
+            '<key>com.studioapps.gaps.widget</key><string>GapsWidget AppStore</string>' \
+            '<key>com.studioapps.gaps.share</key><string>GapsShare AppStore</string>' \
+            '</dict>' \
+            '<key>uploadSymbols</key><true/>' \
+            '</dict></plist>' > "$RUNNER_TEMP/ExportOptions.plist"
+          xcodebuild -exportArchive -archivePath "build/Gaps.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" -exportPath build/export \
+            -authenticationKeyPath "$KEY" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            > export.log 2>&1 || { grep -iE "error" export.log | head -40; tail -30 export.log; rm -f "$KEY"; exit 1; }
+          rm -f "$KEY"
+          echo "Uploaded Gaps build $BUILD. It shows in TestFlight after Apple processes it (10 to 30 minutes)."
+
+      - name: Remove the signing keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
