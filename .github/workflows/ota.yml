@@ -1,0 +1,66 @@
+# Publishes an over-the-air update of Gaps: the JavaScript bundle and assets of Dreajar/gaps, built with
+# `expo export`, served from GitHub Pages (branch gh-pages, folder ota/ios). Installed builds whose native
+# code matches (same runtime version, see ci/runtime.js in Dreajar/gaps) download it and switch to it.
+# Takes about 3 minutes instead of a TestFlight build. Native changes still need the "Gaps iOS" workflow.
+# The bundle holds no keys: the Gemini key lives only in the signed app's Info.plist. The job fails if
+# the key appears anywhere in the published files.
+name: Gaps OTA update
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch or commit of Dreajar/gaps to publish"
+        default: main
+
+permissions:
+  contents: write
+
+concurrency: ota
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GAPS_GEMINI_KEY: ${{ secrets.GAPS_GEMINI_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Dreajar/gaps
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.GAPS_DEPLOY_KEY }}
+          path: gaps
+
+      - uses: actions/checkout@v4
+        with:
+          ref: gh-pages
+          path: site
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Export and build the update
+        working-directory: gaps
+        run: |
+          npm ci
+          RV=$(node ci/runtime.js)
+          echo "Runtime version $RV"
+          npx expo export -p ios --output-dir dist
+          node ci/ota.mjs dist ../site/ota/ios "https://dreajar.github.io/gaps-build/ota/ios" "$RV" "$(npx expo config --type public --json)"
+          echo "RV=$RV" >> "$GITHUB_ENV"
+
+      - name: Check that no key is published
+        run: |
+          if [ -n "$GAPS_GEMINI_KEY" ] && grep -rqF "$GAPS_GEMINI_KEY" site; then echo "The key is in the update. Not publishing."; exit 1; fi
+
+      - name: Publish
+        working-directory: site
+        run: |
+          touch .nojekyll
+          git config user.name "gaps-ota"
+          git config user.email "gaps-ota@users.noreply.github.com"
+          git add -A
+          git commit -q -m "OTA update for runtime $RV from ${{ inputs.ref }}" || echo "Nothing new"
+          git push -q

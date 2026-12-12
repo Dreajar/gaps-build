@@ -1,5 +1,6 @@
 # Builds Gaps (private repo Dreajar/gaps, an Expo app) on a GitHub Mac, signs it and uploads it to TestFlight.
-# This repo is public only so GitHub Actions minutes are free; it holds no app code.
+# This repo is public only so GitHub Actions minutes are free. Its main branch holds no app code; the gh-pages
+# branch holds the compiled JavaScript of over-the-air updates (ota.yml), with no keys in it.
 # All keys are encrypted repository secrets: they are never shown in logs and are not available to forks.
 # Secrets: ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_P8, APPLE_TEAM_ID, DIST_P12, DIST_P12_PASSWORD, GAPS_DEPLOY_KEY,
 # GAPS_GEMINI_KEY, PROFILE_GAPS, PROFILE_GAPS_WIDGET, PROFILE_GAPS_SHARE.
@@ -29,8 +30,8 @@ jobs:
       PROFILE_GAPS: ${{ secrets.PROFILE_GAPS }}
       PROFILE_GAPS_WIDGET: ${{ secrets.PROFILE_GAPS_WIDGET }}
       PROFILE_GAPS_SHARE: ${{ secrets.PROFILE_GAPS_SHARE }}
-      # Built into the JS bundle so the app needs no key screen. Only the founder installs this build.
-      EXPO_PUBLIC_GEMINI_KEY: ${{ secrets.GAPS_GEMINI_KEY }}
+      # Written into Info.plist by app.config.js, so the app needs no key screen. Never in the JS bundle.
+      GAPS_GEMINI_KEY: ${{ secrets.GAPS_GEMINI_KEY }}
     defaults:
       run:
         working-directory: gaps
