@@ -59,6 +59,8 @@ jobs:
           npm ci
           node -e "const f='app.json',fs=require('fs'),a=JSON.parse(fs.readFileSync(f));a.expo.ios.buildNumber=process.env.BUILD;fs.writeFileSync(f,JSON.stringify(a,null,2))"
           npx expo prebuild -p ios --clean
+          # The app's own native module (modules/gaps-audio) must be in the build. Builds 23-28 shipped without it.
+          grep -q "GapsAudio" ios/Podfile.lock || { echo "::error::GapsAudio native module is not linked"; npx expo-modules-autolinking search -p apple | head -40; exit 1; }
           # Manual signing per target: Apple Distribution and each target's App Store profile.
           ruby -e '
             require "xcodeproj"
